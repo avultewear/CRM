@@ -613,9 +613,9 @@ export function registrarPainel(app: Express, { db, rota, autenticar, exigir, au
   app.post('/custos', ...financeiro, rota(async (req, res) => {
     const dados = z.object({
       competencia: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Escolha o mês.'),
-      categoria: z.enum(['PRODUCAO', 'EMBALAGEM', 'FRETE', 'MARKETING', 'FERRAMENTAS', 'PESSOAL', 'IMPOSTOS', 'OUTROS'], { errorMap: () => ({ message: 'Escolha a categoria.' }) }),
+      categoria: z.enum(['PRODUCAO', 'EMBALAGEM', 'FRETE', 'MARKETING', 'FERRAMENTAS', 'PESSOAL', 'IMPOSTOS', 'OUTROS'], { error: 'Escolha a categoria.' }),
       descricao: z.string().trim().min(2, 'Descreva o custo.').max(160),
-      valor: z.number({ invalid_type_error: 'Informe o valor.' }).positive('O valor precisa ser maior que zero.').max(10_000_000),
+      valor: z.number({ error: 'Informe o valor.' }).positive('O valor precisa ser maior que zero.').max(10_000_000),
     }).strict().parse(req.body);
     if (dados.competencia > mesSeguinte(hojeEmBrasilia().slice(0, 7))) throw new ErroHttp(400, 'Lance custos até o mês que vem.');
     const c = await db.transaction().execute(async (trx) => {
@@ -633,7 +633,9 @@ export function registrarPainel(app: Express, { db, rota, autenticar, exigir, au
     if (!c) throw new ErroHttp(404, 'Custo não encontrado.');
     if (c.anuladoEm) throw new ErroHttp(409, 'Este lançamento já foi anulado.');
     await db.transaction().execute(async (trx) => {
-      await trx.updateTable('custoMes').set({ anuladoEm: new Date(), anuladoPor: req.usuario.id, motivoAnulacao: motivo, atualizadoEm: new Date() }).where('id', '=', c.id).execute();
+      const r = await trx.updateTable('custoMes').set({ anuladoEm: new Date(), anuladoPor: req.usuario.id, motivoAnulacao: motivo, atualizadoEm: new Date() })
+        .where('id', '=', c.id).where('anuladoEm', 'is', null).executeTakeFirst();
+      if (r.numUpdatedRows === 0n) throw new ErroHttp(409, 'Este lançamento já foi anulado.');
       await auditar(trx, [{ entidade: 'custo', entidadeId: c.id, acao: 'anular', de: { valor: Number(c.valor), descricao: c.descricao }, para: { motivo }, autorId: req.usuario.id }]);
     });
     res.json({ ok: true });

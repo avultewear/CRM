@@ -46,7 +46,7 @@ const configDaily = z.array(z.object({ id: z.enum(BLOCOS_DAILY), minutos: z.numb
   .refine((l) => new Set(l.map((b) => b.id)).size === l.length, 'Cada bloco aparece uma vez só.');
 /** Ordem e tempo dos blocos do Daily. Ex.: [{"id":"RESULTADO","minutos":3}, …] */
 export const validarDailyConfig = (valor: unknown) => configDaily.safeParse(valor);
-const metasPorEtapa = z.record(z.enum(['LEAD', 'ABORDADO', 'LEVANTAMENTO', 'NEGOCIACAO', 'RECUPERACAO']), z.number().min(0).max(100));
+const metasPorEtapa = z.partialRecord(z.enum(['LEAD', 'ABORDADO', 'LEVANTAMENTO', 'NEGOCIACAO', 'RECUPERACAO']), z.number().min(0).max(100));
 const referenciasTrafego = z.object({
   ctrMin: z.number().min(0).max(100), cpcMax: z.number().min(0), cpmMax: z.number().min(0), frequenciaMax: z.number().min(1).max(50),
   connectRateMin: z.number().min(0).max(100), cplMax: z.number().min(0), taxaConversaMin: z.number().min(0).max(100), taxaLeadMin: z.number().min(0).max(100),

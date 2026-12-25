@@ -1,8 +1,14 @@
 node_modules
 .next
 dist
+# Nenhum arquivo de ambiente entra no Git, só os modelos sem segredo
 .env
-.env.local
+.env.*
+!.env.exemplo
+*.pem
+*.key
+*.sql.gz
+*.dump
 testes-aceite/capturas
 *.log
 demo/saida

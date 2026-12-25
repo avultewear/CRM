@@ -1,0 +1,33 @@
+name: Segurança e testes
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_USER: avulte, POSTGRES_PASSWORD: avulte, POSTGRES_DB: avulte_teste }
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run tipos -w apps/api
+      - run: npm test
+      - run: npm run build -w apps/web
+      # Reprova só com falha alta ou crítica nas dependências que vão para produção.
+      - run: npm audit --omit=dev --audit-level=high
+  segredos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      # Procura chaves e senhas em todo o histórico.
+      - run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.24.3 git /repo --redact --no-banner
