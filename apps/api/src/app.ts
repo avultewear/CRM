@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import jwt from 'jsonwebtoken';
+import { sql } from 'kysely';
 import { z, ZodError } from 'zod';
 import { registrarAtendimento } from './atendimento.js';
 import { registrarClientes } from './clientes.js';
@@ -22,7 +24,9 @@ const numero = (v: string | number | null) => (v === null ? null : Number(v));
 const CAMPOS_CIFRA = ['comissaoPct', 'comissaoTeto', 'limiteDescontoPct'] as const;
 // Regra 7: metas são dos Sócios. O Gerente vê a meta de cada pessoa, mas não altera.
 const CAMPOS_SO_SOCIO = [...CAMPOS_CIFRA, 'metaMensal'] as const;
-const HASH_FALSO = bcrypt.hashSync('senha-que-nunca-confere', 4);
+// Mesmo custo das senhas de verdade: a demora da resposta não revela se o e-mail existe.
+const CUSTO_SENHA = 10;
+const HASH_FALSO = bcrypt.hashSync('senha-que-nunca-confere', CUSTO_SENHA);
 
 function publico(u: Usuario, verCifras: boolean) {
   const base = {
@@ -41,7 +45,9 @@ const moeda = z.number().min(0).nullable();
 const dadosPessoa = z.object({
   nome: z.string().trim().min(2),
   email: z.string().trim().toLowerCase().email(),
-  senha: z.string().min(8, 'A senha precisa de pelo menos 8 caracteres.'),
+  // O bcrypt só usa os primeiros 72 bytes.
+  senha: z.string().min(8, 'A senha precisa de pelo menos 8 caracteres.')
+    .refine((s) => Buffer.byteLength(s) <= 72, 'A senha pode ter até 72 caracteres.'),
   papel: z.enum(PAPEIS),
   funcao: z.string().trim().max(80).nullable(),
   vende: z.boolean(),
@@ -62,6 +68,14 @@ export function criarApp({ db, jwtSegredo, origemWeb, rotinaSegredo, metaChave, 
 }) {
   const app = express();
   app.disable('x-powered-by');
+  // Só JSON, sem adivinhação de tipo, sem abrir em moldura e sem cópia guardada no caminho.
+  app.use((_req, res, next) => {
+    res.set({
+      'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    });
+    next();
+  });
   app.use(cors({ origin: origemWeb }));
   app.use(express.json({ limit: '100kb' }));
 
@@ -73,14 +87,14 @@ export function criarApp({ db, jwtSegredo, origemWeb, rotinaSegredo, metaChave, 
     (async () => {
       const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
       if (!token) throw new ErroHttp(401, 'Entre para continuar.');
-      let id: string;
+      let id: string; let versao: number | undefined;
       try {
-        id = (jwt.verify(token, jwtSegredo) as { sub: string }).sub;
+        ({ sub: id, v: versao } = jwt.verify(token, jwtSegredo, { algorithms: ['HS256'] }) as { sub: string; v?: number });
       } catch {
         throw new ErroHttp(401, 'Sessão inválida ou expirada.');
       }
       const usuario = await db.selectFrom('usuario').selectAll().where('id', '=', id).executeTakeFirst();
-      if (!usuario || !usuario.ativo) throw new ErroHttp(401, 'Sessão inválida ou expirada.');
+      if (!usuario || !usuario.ativo || usuario.versaoSessao !== versao) throw new ErroHttp(401, 'Sessão inválida ou expirada.');
       (req as Pedido).usuario = usuario;
     })().then(() => next(), next);
   };
@@ -99,33 +113,37 @@ export function criarApp({ db, jwtSegredo, origemWeb, rotinaSegredo, metaChave, 
 
   app.get('/saude', (_req, res) => { res.json({ ok: true }); });
 
-  // Freio contra adivinhação de senha: 8 erros seguidos no mesmo e-mail travam a entrada por 15 minutos.
+  // Freio contra adivinhação de senha: 8 erros no mesmo e-mail travam a entrada por 15 minutos.
+  // Cada tentativa é contada no banco ANTES de conferir a senha: pedidos simultâneos, reinício e vários servidores não furam o limite.
   const LIMITE_ERROS = 8;
   const JANELA_MS = 15 * 60 * 1000;
-  const erros = new Map<string, { quantos: number; ate: number }>();
-  const travado = (email: string) => {
-    const e = erros.get(email);
-    if (e && e.ate <= Date.now()) erros.delete(email);
-    return (erros.get(email)?.quantos ?? 0) >= LIMITE_ERROS;
-  };
-  const contarErro = (email: string) => {
-    const e = erros.get(email);
-    erros.set(email, { quantos: (e?.quantos ?? 0) + 1, ate: e?.ate ?? Date.now() + JANELA_MS });
-    if (erros.size > 5000) erros.clear();
-  };
+  async function contarTentativa(chave: string): Promise<number> {
+    const agora = new Date();
+    const ate = new Date(agora.getTime() + JANELA_MS);
+    await db.deleteFrom('tentativaLogin').where('ate', '<=', agora).execute();
+    const linha = await db.insertInto('tentativaLogin').values({ chave, ate })
+      .onConflict((oc) => oc.column('chave').doUpdateSet((eb) => ({ quantos: eb('tentativaLogin.quantos', '+', 1), atualizadoEm: agora })))
+      .returning('quantos').executeTakeFirstOrThrow();
+    return linha.quantos;
+  }
 
   // ---- Login
   app.post('/auth/login', rota(async (req, res) => {
-    const { email, senha } = z.object({ email: z.string().trim().toLowerCase(), senha: z.string() }).parse(req.body);
-    if (travado(email)) throw new ErroHttp(429, 'Muitas tentativas. Aguarde 15 minutos e tente de novo.');
+    const { email, senha } = z.object({ email: z.string().trim().toLowerCase().max(200), senha: z.string().max(200) }).parse(req.body);
+    const chave = createHash('sha256').update(email).digest('hex');
+    const tentativa = await contarTentativa(chave);
     const usuario = await db.selectFrom('usuario').selectAll().where('email', '=', email).executeTakeFirst();
-    const confere = await bcrypt.compare(senha, usuario?.senhaHash ?? HASH_FALSO);
-    if (!usuario || !usuario.ativo || !confere) {
-      contarErro(email);
-      throw new ErroHttp(401, 'E-mail ou senha incorretos.');
+    if (tentativa > LIMITE_ERROS) {
+      // Registra o bloqueio uma vez por janela, e nunca a senha tentada.
+      if (usuario && tentativa === LIMITE_ERROS + 1) {
+        await auditar(db, [{ entidade: 'usuario', entidadeId: usuario.id, acao: 'bloquear_login', campo: 'login', para: { minutos: JANELA_MS / 60_000 }, autorId: null }]);
+      }
+      throw new ErroHttp(429, 'Muitas tentativas. Aguarde 15 minutos e tente de novo.');
     }
-    erros.delete(email);
-    const token = jwt.sign({ sub: usuario.id }, jwtSegredo, { expiresIn: '12h' });
+    const confere = await bcrypt.compare(senha, usuario?.senhaHash ?? HASH_FALSO);
+    if (!usuario || !usuario.ativo || !confere) throw new ErroHttp(401, 'E-mail ou senha incorretos.');
+    await db.deleteFrom('tentativaLogin').where('chave', '=', chave).execute();
+    const token = jwt.sign({ sub: usuario.id, v: usuario.versaoSessao }, jwtSegredo, { algorithm: 'HS256', expiresIn: '12h' });
     res.json({ token, usuario: publico(usuario, true), permissoes: permissoesDe(usuario.papel) });
   }));
 
@@ -163,7 +181,7 @@ export function criarApp({ db, jwtSegredo, origemWeb, rotinaSegredo, metaChave, 
     }
     await exigirCodigoLivre(dados.codigoVendedor);
     const { senha, ...resto } = dados;
-    const senhaHash = await bcrypt.hash(senha, 10);
+    const senhaHash = await bcrypt.hash(senha, CUSTO_SENHA);
     const criada = await db.transaction().execute(async (trx) => {
       const u = await trx.insertInto('usuario').values({
         funcao: null, metaMensal: null, comissaoPct: null, comissaoTeto: null, limiteDescontoPct: null,
@@ -203,7 +221,9 @@ export function criarApp({ db, jwtSegredo, origemWeb, rotinaSegredo, metaChave, 
       linhas.push({ ...registro, campo, de: atual, para: novo });
     }
     if (senha) {
-      mudancas.senhaHash = await bcrypt.hash(senha, 10);
+      mudancas.senhaHash = await bcrypt.hash(senha, CUSTO_SENHA);
+      // Senha nova derruba as sessões abertas com a antiga.
+      mudancas.versaoSessao = sql`versao_sessao + 1`;
       // A auditoria registra que a senha mudou, nunca a senha nem o hash.
       linhas.push({ ...registro, campo: 'senha', para: 'alterada' });
     }
@@ -231,7 +251,7 @@ export function criarApp({ db, jwtSegredo, origemWeb, rotinaSegredo, metaChave, 
     if (!definicaoDe(chave)) throw new ErroHttp(404, 'Parâmetro fora do catálogo.');
     const { valor, justificativa } = z.object({
       valor: z.unknown(),
-      justificativa: z.string({ required_error: 'Toda mudança precisa de uma justificativa.' }).trim()
+      justificativa: z.string({ error: 'Toda mudança precisa de uma justificativa.' }).trim()
         .min(5, 'Escreva uma justificativa com pelo menos 5 caracteres.'),
     }).parse(req.body);
     const validacao = validarParametro(chave, valor);

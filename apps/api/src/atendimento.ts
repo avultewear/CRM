@@ -6,7 +6,7 @@ import { comoJson, type Banco, type Etapa, type TabelaCliente, type TabelaOportu
 import { mediana } from './calculo.js';
 import { cupomValido, gerarGanhos } from './ganhos.js';
 import { aoConfirmarVenda, quemIndicou } from './clientes.js';
-import { ErroHttp, type Ferramentas, type LinhaAuditoria, type Usuario } from './http.js';
+import { ErroHttp, exigirMudanca, type Ferramentas, type LinhaAuditoria, type Usuario } from './http.js';
 import { pode } from './papeis.js';
 
 type Oportunidade = Selectable<TabelaOportunidade>;
@@ -274,7 +274,7 @@ export function registrarAtendimento(app: Express, { db, rota, autenticar, exigi
     nome: z.string().trim().min(2, 'Informe o nome.').max(120),
     telefone: z.string().trim().min(8, 'Informe o telefone.').max(30),
     canal: z.enum(['WHATSAPP', 'INSTAGRAM', 'SITE', 'MANUAL']),
-    origem: z.enum(['ANUNCIO', 'POST', 'INFLUENCIADOR', 'INDICACAO', 'ORGANICO', 'OUTRO'], { required_error: 'Informe a origem do lead.' }),
+    origem: z.enum(['ANUNCIO', 'POST', 'INFLUENCIADOR', 'INDICACAO', 'ORGANICO', 'OUTRO'], { error: 'Informe a origem do lead.' }),
     origemDetalhe: z.string().trim().max(160).nullable().optional(),
     interesse: z.string().trim().max(160).nullable().optional(),
     tamanho: z.string().trim().max(20).nullable().optional(),
@@ -336,11 +336,15 @@ export function registrarAtendimento(app: Express, { db, rota, autenticar, exigi
       return { o, c, clienteJaExistia, vendedorNome };
     });
 
+    // O lead pode ter ido para outra pessoa (cliente que já tem vendedor, ou rodízio).
+    // Nesse caso quem cadastrou só sabe com quem ficou: nome, e-mail e CPF do cliente são de quem o atende.
+    const comOutraPessoa = resultado.o.vendedorId !== req.usuario.id && !veTodos(req.usuario);
     res.status(201).json({
-      oportunidade: vista(resultado.o, resultado.c, resultado.vendedorNome, null),
+      oportunidade: comOutraPessoa
+        ? { id: resultado.o.id, vendedorId: resultado.o.vendedorId, vendedorNome: resultado.vendedorNome }
+        : vista(resultado.o, resultado.c, resultado.vendedorNome, null),
       clienteJaExistia: resultado.clienteJaExistia,
-      // O lead pode ter ido para outra pessoa (cliente que já tem vendedor, ou rodízio).
-      comOutraPessoa: resultado.o.vendedorId !== req.usuario.id && !veTodos(req.usuario),
+      comOutraPessoa,
     });
   }));
 
@@ -485,7 +489,7 @@ export function registrarAtendimento(app: Express, { db, rota, autenticar, exigi
   // ---- Perdido: o motivo decide o destino
   app.post('/oportunidades/:id/perder', ...ver, rota(async (req, res) => {
     const { o, c } = await carregar(req.params.id, req.usuario);
-    const { motivo } = z.object({ motivo: z.string({ required_error: 'Escolha o motivo da perda.' }) }).parse(req.body);
+    const { motivo } = z.object({ motivo: z.string({ error: 'Escolha o motivo da perda.' }) }).parse(req.body);
     await db.transaction().execute((trx) => perder(trx, o, c, motivo, req.usuario.id, new Date()));
     res.json({ destino: motivoPorId(motivo)!.destino });
   }));
@@ -576,7 +580,7 @@ export function registrarAtendimento(app: Express, { db, rota, autenticar, exigi
     const { o, c } = await carregar(req.params.id, req.usuario);
     const dados = z.object({
       titulo: z.string().trim().min(2, 'Descreva o lembrete.').max(160),
-      prazo: z.coerce.date({ errorMap: () => ({ message: 'Informe a data do lembrete.' }) }),
+      prazo: z.coerce.date({ error: 'Informe a data do lembrete.' }),
     }).parse(req.body);
     await db.insertInto('atividade').values({
       tipo: 'LEMBRETE', oportunidadeId: o.id, responsavelId: o.vendedorId ?? req.usuario.id,
@@ -617,7 +621,8 @@ export function registrarAtendimento(app: Express, { db, rota, autenticar, exigi
     const quando = new Date();
     let efeito = 'Tarefa concluída.';
     await db.transaction().execute(async (trx) => {
-      await trx.updateTable('atividade').set({ status: 'FEITA', resultado, concluidaEm: quando, atualizadoEm: quando }).where('id', '=', a.id).execute();
+      exigirMudanca(await trx.updateTable('atividade').set({ status: 'FEITA', resultado, concluidaEm: quando, atualizadoEm: quando })
+        .where('id', '=', a.id).where('status', '=', 'ABERTA').executeTakeFirst(), 'Esta tarefa já foi concluída.');
       const linhas: LinhaAuditoria[] = [{ entidade: 'atividade', entidadeId: a.id, acao: 'concluir', campo: 'resultado', para: resultado, autorId: req.usuario.id }];
       if (a.tipo === 'FOLLOW' && a.oportunidadeId) {
         const o = await trx.selectFrom('oportunidade').selectAll().where('id', '=', a.oportunidadeId).executeTakeFirstOrThrow();
@@ -696,6 +701,9 @@ export function registrarAtendimento(app: Express, { db, rota, autenticar, exigi
     const indicadoPorId = dados.indicacao ? await quemIndicou(db, dados.indicacao, c.id) : null;
     const quando = new Date();
     const venda = await db.transaction().execute(async (trx) => {
+      // Trava a oportunidade: de dois lançamentos juntos, o segundo recebe um aviso claro, não um erro interno.
+      const viva = await trx.selectFrom('oportunidade').select(['situacao', 'etapa']).where('id', '=', o.id).forUpdate().executeTakeFirstOrThrow();
+      if (viva.situacao !== 'ABERTA' || viva.etapa === 'VENDA') throw new ErroHttp(409, 'Esta oportunidade já foi fechada.');
       if (dados.cpf) await gravarCpf(trx, c, dados.cpf, req.usuario.id);
       const aguardando = await trx.selectFrom('vendaDireta').select('id').where('oportunidadeId', '=', o.id).where('situacao', '=', 'AGUARDANDO').executeTakeFirst();
       if (aguardando) throw new ErroHttp(409, 'Já existe uma venda direta desta oportunidade aguardando confirmação.');
@@ -747,7 +755,9 @@ export function registrarAtendimento(app: Express, { db, rota, autenticar, exigi
     const v = await vendaAguardando(req.params.id);
     const quando = new Date();
     await db.transaction().execute(async (trx) => {
-      await trx.updateTable('vendaDireta').set({ situacao: 'CONFIRMADA', decididaPor: req.usuario.id, decididaEm: quando, atualizadoEm: quando }).where('id', '=', v.id).execute();
+      // Quem chega primeiro decide: confirmar duas vezes não gera comissão em dobro.
+      exigirMudanca(await trx.updateTable('vendaDireta').set({ situacao: 'CONFIRMADA', decididaPor: req.usuario.id, decididaEm: quando, atualizadoEm: quando })
+        .where('id', '=', v.id).where('situacao', '=', 'AGUARDANDO').executeTakeFirst(), 'Esta venda já foi decidida.');
       const o = await trx.selectFrom('oportunidade').selectAll().where('id', '=', v.oportunidadeId).executeTakeFirstOrThrow();
       if (o.situacao === 'ABERTA') {
         await avancarAte(trx, o, 'VENDA', req.usuario.id, quando);
@@ -768,10 +778,11 @@ export function registrarAtendimento(app: Express, { db, rota, autenticar, exigi
 
   app.post('/vendas-diretas/:id/recusar', autenticar, exigir('vendas.confirmar'), rota(async (req, res) => {
     const v = await vendaAguardando(req.params.id);
-    const { motivo } = z.object({ motivo: z.string({ required_error: 'Diga por que a venda foi recusada.' }).trim().min(5, 'Diga por que a venda foi recusada.').max(300) }).parse(req.body);
+    const { motivo } = z.object({ motivo: z.string({ error: 'Diga por que a venda foi recusada.' }).trim().min(5, 'Diga por que a venda foi recusada.').max(300) }).parse(req.body);
     const quando = new Date();
     await db.transaction().execute(async (trx) => {
-      await trx.updateTable('vendaDireta').set({ situacao: 'CANCELADA', motivoRecusa: motivo, decididaPor: req.usuario.id, decididaEm: quando, atualizadoEm: quando }).where('id', '=', v.id).execute();
+      exigirMudanca(await trx.updateTable('vendaDireta').set({ situacao: 'CANCELADA', motivoRecusa: motivo, decididaPor: req.usuario.id, decididaEm: quando, atualizadoEm: quando })
+        .where('id', '=', v.id).where('situacao', '=', 'AGUARDANDO').executeTakeFirst(), 'Esta venda já foi decidida.');
       await auditar(trx, [{ entidade: 'vendaDireta', entidadeId: v.id, acao: 'recusar', campo: 'situacao', de: 'AGUARDANDO', para: { situacao: 'CANCELADA', motivo }, autorId: req.usuario.id }]);
     });
     res.json({ ok: true });

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { Banco } from './banco.js';
 import { mediana, variacaoPct } from './calculo.js';
 import { hojeEmBrasilia, parametroNumero } from './ganhos.js';
-import { ErroHttp, type Ferramentas } from './http.js';
+import { ErroHttp, segredoConfere, type Ferramentas } from './http.js';
 import { ClienteMeta, contasDoToken, decifrar, diagnosticar, ErroMeta, mascararToken, mesesComDadosDaMeta, sincronizarParte, VERSAO_PADRAO, cifrar, type Buscar } from './meta.js';
 import { METRICAS } from './metricas.js';
 import { pode } from './papeis.js';
@@ -186,7 +186,7 @@ export function registrarTrafego(app: Express, { db, rota, autenticar, exigir, a
   }));
   /** Rotina do dia (agendador): uma parte por chamada, para caber em 30 s. */
   app.post('/rotinas/trafego', rota(async (req, res) => {
-    if (!opcoes.rotinaSegredo || req.get('x-rotina-segredo') !== opcoes.rotinaSegredo) throw new ErroHttp(401, 'Rotina não autorizada.');
+    if (!segredoConfere(req.headers['x-rotina-segredo'], opcoes.rotinaSegredo)) throw new ErroHttp(401, 'Rotina não autorizada.');
     const { parte } = z.object({ parte: z.enum(['estrutura', 'dias', 'historico']) }).strict().parse(req.body);
     if (!(await conexaoAtiva())) return void res.json({ semConexao: true });
     res.json(await sincronizar(parte));

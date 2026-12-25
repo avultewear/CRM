@@ -104,7 +104,7 @@ retrata cada tela com cinco papéis (Sócio, Gerente, Vendedor, Influenciador e 
 | Onde | Variável | Para quê |
 | --- | --- | --- |
 | API | `DATABASE_URL` | endereço do PostgreSQL |
-| API | `JWT_SEGREDO` | segredo das sessões (16 caracteres ou mais, aleatório) |
+| API | `JWT_SEGREDO` | segredo das sessões (32 caracteres ou mais, aleatório; gere com `openssl rand -base64 48`) |
 | API | `ORIGEM_WEB` | endereço das telas |
 | API | `PORTA` | porta da API (padrão 4000) |
 | API | `SEMENTE_SENHA` | senha das pessoas fictícias do `semear` |
@@ -113,4 +113,9 @@ retrata cada tela com cinco papéis (Sócio, Gerente, Vendedor, Influenciador e 
 | API | `META_API_VERSAO` | versão da API de Marketing da Meta (padrão `v26.0`) |
 | Telas | `API_URL` | endereço da API |
 
-Chaves e senhas ficam só nas variáveis de ambiente, nunca no código.
+Chaves e senhas ficam só nas variáveis de ambiente, nunca no código. O servidor não sobe com os valores de exemplo.
+
+## Segurança
+
+O checklist, o que cada camada faz e o que falta estão em `SEGURANCA.md`. Os testes de regressão ficam em
+`apps/api/testes/seguranca.test.ts` e rodam com `npm test`.

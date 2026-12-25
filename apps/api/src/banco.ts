@@ -23,6 +23,15 @@ export interface TabelaUsuario {
   limiteDescontoPct: Numerico;
   codigoVendedor: string | null;
   editaEstoque: Generated<boolean>;
+  versaoSessao: Generated<number>;
+  criadoEm: Generated<Date>;
+  atualizadoEm: Generated<Date>;
+}
+
+export interface TabelaTentativaLogin {
+  chave: string;
+  quantos: Generated<number>;
+  ate: Date;
   criadoEm: Generated<Date>;
   atualizadoEm: Generated<Date>;
 }
@@ -326,6 +335,7 @@ export interface TabelaGastoManual { id: Generated<string>; competencia: string;
 
 export interface Tabelas {
   usuario: TabelaUsuario;
+  tentativaLogin: TabelaTentativaLogin;
   parametro: TabelaParametro;
   historicoParametro: TabelaHistoricoParametro;
   auditoria: TabelaAuditoria;

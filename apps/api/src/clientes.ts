@@ -6,7 +6,7 @@ import { mascararCpf } from './atendimento.js';
 import type { Banco } from './banco.js';
 import { mediana } from './calculo.js';
 import { cancelarGanhos, parametroNumero } from './ganhos.js';
-import { ErroHttp, type Ferramentas, type Usuario } from './http.js';
+import { ErroHttp, exigirMudanca, type Ferramentas, type Usuario } from './http.js';
 import { pode } from './papeis.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -287,15 +287,18 @@ export function registrarClientes(app: Express, { db, rota, autenticar, exigir, 
     const dados = z.object({
       item: z.string().trim().min(2, 'Escolha a peça.').max(160),
       quantidade: z.number().int().min(1).max(999),
-      motivo: z.enum(['TAMANHO', 'DEFEITO', 'NAO_GOSTOU', 'ARREPENDIMENTO'], { errorMap: () => ({ message: 'Escolha o motivo.' }) }),
+      motivo: z.enum(['TAMANHO', 'DEFEITO', 'NAO_GOSTOU', 'ARREPENDIMENTO'], { error: 'Escolha o motivo.' }),
       observacao: z.string().trim().max(500).optional(),
     }).strict().parse(req.body);
     const itens = v.itens as Array<{ descricao: string; quantidade: number }>;
     const daVenda = itens.find((i) => i.descricao === dados.item);
     if (!daVenda) throw new ErroHttp(400, 'Esta peça não faz parte da venda.');
-    const jaPedidas = await db.selectFrom('troca').select((eb) => eb.fn.sum<string>('quantidade').as('q')).where('vendaDiretaId', '=', v.id).where('item', '=', dados.item).executeTakeFirst();
-    if (Number(jaPedidas?.q ?? 0) + dados.quantidade > daVenda.quantidade) throw new ErroHttp(409, 'Já existe troca para todas as unidades desta peça.');
     const t = await db.transaction().execute(async (trx) => {
+      // Trava a venda: a soma das trocas já pedidas não muda enquanto esta entra.
+      const viva = await trx.selectFrom('vendaDireta').select('devolvidaEm').where('id', '=', v.id).forUpdate().executeTakeFirstOrThrow();
+      if (viva.devolvidaEm) throw new ErroHttp(409, 'O valor desta venda já foi devolvido.');
+      const jaPedidas = await trx.selectFrom('troca').select((eb) => eb.fn.sum<string>('quantidade').as('q')).where('vendaDiretaId', '=', v.id).where('item', '=', dados.item).executeTakeFirst();
+      if (Number(jaPedidas?.q ?? 0) + dados.quantidade > daVenda.quantidade) throw new ErroHttp(409, 'Já existe troca para todas as unidades desta peça.');
       const linha = await trx.insertInto('troca').values({ vendaDiretaId: v.id, clienteId: c.id, item: dados.item, quantidade: dados.quantidade, motivo: dados.motivo, observacao: dados.observacao || null, abertaPor: req.usuario.id })
         .returning('id').executeTakeFirstOrThrow();
       await auditar(trx, [{ entidade: 'troca', entidadeId: linha.id, acao: 'criar', para: { cliente: c.nome, item: dados.item, motivo: dados.motivo }, autorId: req.usuario.id }]);
@@ -315,10 +318,11 @@ export function registrarClientes(app: Express, { db, rota, autenticar, exigir, 
   app.post('/trocas/:id/receber', autenticar, exigir('atendimento.todos'), rota(async (req, res) => {
     const t = await carregarTroca(req.params.id, req.usuario);
     if (t.situacao !== 'SOLICITADA') throw new ErroHttp(409, 'A peça desta troca já foi recebida.');
-    const { estado } = z.object({ estado: z.enum(['BOM', 'DEFEITO'], { errorMap: () => ({ message: 'Diga em que estado a peça chegou.' }) }) }).strict().parse(req.body);
+    const { estado } = z.object({ estado: z.enum(['BOM', 'DEFEITO'], { error: 'Diga em que estado a peça chegou.' }) }).strict().parse(req.body);
     const quando = new Date();
     await db.transaction().execute(async (trx) => {
-      await trx.updateTable('troca').set({ situacao: 'PECA_RECEBIDA', estadoDaPeca: estado, recebidaEm: quando, atualizadoEm: quando }).where('id', '=', t.id).execute();
+      exigirMudanca(await trx.updateTable('troca').set({ situacao: 'PECA_RECEBIDA', estadoDaPeca: estado, recebidaEm: quando, atualizadoEm: quando })
+        .where('id', '=', t.id).where('situacao', '=', 'SOLICITADA').executeTakeFirst(), 'A peça desta troca já foi recebida.');
       await auditar(trx, [{ entidade: 'troca', entidadeId: t.id, acao: 'receber', para: { estado }, autorId: req.usuario.id }]);
     });
     res.json({ ok: true });
@@ -327,12 +331,13 @@ export function registrarClientes(app: Express, { db, rota, autenticar, exigir, 
   app.post('/trocas/:id/resolver', autenticar, exigir('atendimento.todos'), rota(async (req, res) => {
     const t = await carregarTroca(req.params.id, req.usuario);
     if (t.situacao !== 'PECA_RECEBIDA') throw new ErroHttp(409, t.situacao === 'RESOLVIDA' ? 'Esta troca já foi resolvida.' : 'Registre primeiro o recebimento da peça.');
-    const { resolucao } = z.object({ resolucao: z.enum(['NOVA_PECA', 'VALOR_DEVOLVIDO'], { errorMap: () => ({ message: 'Escolha como a troca foi resolvida.' }) }) }).strict().parse(req.body);
+    const { resolucao } = z.object({ resolucao: z.enum(['NOVA_PECA', 'VALOR_DEVOLVIDO'], { error: 'Escolha como a troca foi resolvida.' }) }).strict().parse(req.body);
     // Devolver o valor mexe no pró-labore e nas comissões: é decisão dos Sócios.
     if (resolucao === 'VALOR_DEVOLVIDO' && !pode(req.usuario.papel, 'vendas.confirmar')) throw new ErroHttp(403, 'A devolução do valor é confirmada por um Sócio.');
     const quando = new Date();
     const cancelados = await db.transaction().execute(async (trx) => {
-      await trx.updateTable('troca').set({ situacao: 'RESOLVIDA', resolucao, resolvidaPor: req.usuario.id, resolvidaEm: quando, atualizadoEm: quando }).where('id', '=', t.id).execute();
+      exigirMudanca(await trx.updateTable('troca').set({ situacao: 'RESOLVIDA', resolucao, resolvidaPor: req.usuario.id, resolvidaEm: quando, atualizadoEm: quando })
+        .where('id', '=', t.id).where('situacao', '=', 'PECA_RECEBIDA').executeTakeFirst(), 'Esta troca já foi resolvida.');
       let ganhos = 0;
       if (resolucao === 'VALOR_DEVOLVIDO') {
         await trx.updateTable('vendaDireta').set({ devolvidaEm: quando, atualizadoEm: quando }).where('id', '=', t.vendaDiretaId).execute();

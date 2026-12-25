@@ -16,5 +16,8 @@
     "aceite:6": "node testes-aceite/aceite-etapa6.mjs",
     "aceite:7": "node testes-aceite/aceite-etapa7.mjs",
     "demo": "node demo/gerar-demo.mjs"
+  },
+  "overrides": {
+    "postcss": "^8.5.23"
   }
 }

@@ -1,8 +1,8 @@
-import { timingSafeEqual } from 'node:crypto';
 import type { Express } from 'express';
+import { sql } from 'kysely';
 import { z } from 'zod';
 import type { Banco, TipoGanho } from './banco.js';
-import { ErroHttp, type Ferramentas, type LinhaAuditoria, type Usuario } from './http.js';
+import { ErroHttp, exigirMudanca, segredoConfere, type Ferramentas, type LinhaAuditoria, type Usuario } from './http.js';
 import { gerarSequencias } from './clientes.js';
 import { pode } from './papeis.js';
 
@@ -52,6 +52,8 @@ async function jaGeradoNoMes(trx: Banco, tipo: TipoGanho, competencia: string, q
  * Regra 13: sem a porcentagem definida em Metas (ou na pessoa), nada é gerado. Nenhum valor é inventado.
  */
 export async function gerarGanhos(trx: Banco, vendaDiretaId: string, quando: Date): Promise<void> {
+  // Uma geração por vez: o teto mensal soma o que já foi gerado, e duas vendas juntas passariam dele.
+  await sql`select pg_advisory_xact_lock(hashtext('avulte.ganhos'))`.execute(trx);
   const venda = await trx.selectFrom('vendaDireta').selectAll().where('id', '=', vendaDiretaId).executeTakeFirstOrThrow();
   const base = Number(venda.valor);
   if (!(base > 0)) return;
@@ -425,7 +427,8 @@ export function registrarGanhos(app: Express, { db, rota, autenticar, exigir, au
     const g = await carregarComissao(req.params.id, 'AGUARDANDO');
     const quando = new Date();
     await db.transaction().execute(async (trx) => {
-      await trx.updateTable('ganho').set({ situacao: 'LIBERADA', liberadaEm: quando, atualizadoEm: quando }).where('id', '=', g.id).execute();
+      exigirMudanca(await trx.updateTable('ganho').set({ situacao: 'LIBERADA', liberadaEm: quando, atualizadoEm: quando })
+        .where('id', '=', g.id).where('situacao', '=', 'AGUARDANDO').executeTakeFirst(), 'Esta comissão não está aguardando.');
       await auditar(trx, [{ entidade: 'ganho', entidadeId: g.id, acao: 'liberar', campo: 'situacao', de: 'AGUARDANDO', para: 'LIBERADA', autorId: req.usuario.id }]);
     });
     res.json({ ok: true });
@@ -435,7 +438,8 @@ export function registrarGanhos(app: Express, { db, rota, autenticar, exigir, au
     const g = await carregarComissao(req.params.id, 'LIBERADA');
     const quando = new Date();
     await db.transaction().execute(async (trx) => {
-      await trx.updateTable('ganho').set({ situacao: 'PAGA', pagaEm: quando, pagaPor: req.usuario.id, atualizadoEm: quando }).where('id', '=', g.id).execute();
+      exigirMudanca(await trx.updateTable('ganho').set({ situacao: 'PAGA', pagaEm: quando, pagaPor: req.usuario.id, atualizadoEm: quando })
+        .where('id', '=', g.id).where('situacao', '=', 'LIBERADA').executeTakeFirst(), 'Só dá para pagar uma comissão liberada.');
       await auditar(trx, [{ entidade: 'ganho', entidadeId: g.id, acao: 'pagar', campo: 'situacao', de: 'LIBERADA', para: { situacao: 'PAGA', valor: Number(g.valor) }, autorId: req.usuario.id }]);
     });
     res.json({ ok: true });
@@ -443,9 +447,7 @@ export function registrarGanhos(app: Express, { db, rota, autenticar, exigir, au
 
   // ---------------------------------------------------------------- Rotina do dia (cron externo)
   app.post('/rotinas/dia', rota(async (req, res) => {
-    const enviado = Buffer.from(String(req.headers['x-rotina-segredo'] ?? ''));
-    const esperado = Buffer.from(rotinaSegredo ?? '');
-    if (!rotinaSegredo || enviado.length !== esperado.length || !timingSafeEqual(enviado, esperado)) throw new ErroHttp(401, 'Rotina não autorizada.');
+    if (!segredoConfere(req.headers['x-rotina-segredo'], rotinaSegredo)) throw new ErroHttp(401, 'Rotina não autorizada.');
     const liberadas = await liberarGanhosVencidos(db);
     const sequencias = await gerarSequencias(db);
     const feito = { comissoesLiberadas: liberadas, tarefasDeRecompra: sequencias.recompra, tarefasDeEmRisco: sequencias.emRisco };
